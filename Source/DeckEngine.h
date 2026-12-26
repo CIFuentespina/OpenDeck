@@ -1,5 +1,6 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
+#include "Bpm.h"
 
 struct ChannelStrip : juce::AudioSource
 {
@@ -80,6 +81,7 @@ struct DeckEngine
     std::unique_ptr<TrackSource> reader;
     double hot[4] { -1, -1, -1, -1 };
     double rate = 44100, loopIn = -1;
+    Beat beat;
     ChannelStrip strip { output };
     double cue = 0;
 
@@ -93,6 +95,7 @@ struct DeckEngine
         next->data.setSize (2, (int) r->lengthInSamples);
         r->read (&next->data, 0, (int) r->lengthInSamples, 0, true, true);
         rate = r->sampleRate;
+        beat = detectBeat (next->data.getReadPointer (0), (long) r->lengthInSamples, rate);
         transport.stop();
         transport.setSource (next.get(), 0, nullptr, rate);
         reader = std::move (next);
@@ -124,6 +127,15 @@ struct DeckEngine
         if (len < (juce::int64) (rate * 0.02) || a + len > reader->getTotalLength()) return;
         reader->loopEnd = a + len;
         if (reader->pos >= a + len) reader->pos = a;
+    }
+    void beatLoop (int beats)
+    {
+        if (! reader || beat.bpm <= 0) return;
+        const double p = 60.0 / beat.bpm, now = transport.getCurrentPosition();
+        const double start = juce::jmax (0.0, beat.first + std::floor ((now - beat.first) / p) * p);
+        if (start + beats * p > transport.getLengthInSeconds()) return;
+        reader->loopStart = (juce::int64) (start * rate);
+        reader->loopEnd = (juce::int64) ((start + beats * p) * rate);
     }
     void exitLoop() { if (reader) reader->loopEnd = 0; }
     void playPause() { if (transport.isPlaying()) transport.stop(); else if (reader) transport.start(); }

@@ -49,7 +49,9 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     std::unique_ptr<FileChooser> chooser;
     Rectangle<int> waveArea;
     JogWheel jog;
-    TextButton hotPad[4], loopPad[5];
+    TextButton hotPad[4], loopPad[9];
+    TextButton sync { "Sync" };
+    DeckView* other = nullptr;
     bool isRight = false;
 
     DeckView (AudioFormatManager& f) : formats (f), wave (512, f, cache)
@@ -88,13 +90,15 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
             };
             addAndMakeVisible (hotPad[i]);
         }
-        const char* loops[] { "IN", "OUT", "1/2", "x2", "EXIT" };
-        for (int i = 0; i < 5; ++i) { loopPad[i].setButtonText (loops[i]); addAndMakeVisible (loopPad[i]); }
+        const char* loops[] { "IN", "OUT", "1/2", "x2", "EXIT", "1", "2", "4", "8" };
+        for (int i = 0; i < 9; ++i) { loopPad[i].setButtonText (loops[i]); addAndMakeVisible (loopPad[i]); }
         loopPad[0].onClick = [this] { engine.setIn(); };
         loopPad[1].onClick = [this] { engine.setOut(); };
         loopPad[2].onClick = [this] { engine.scaleLoop (0.5); };
         loopPad[3].onClick = [this] { engine.scaleLoop (2.0); };
         loopPad[4].onClick = [this] { engine.exitLoop(); };
+        for (int i = 0; i < 4; ++i) loopPad[5 + i].onClick = [this, i] { engine.beatLoop (1 << i); };
+        addAndMakeVisible (sync); sync.onClick = [this] { syncToOther(); };
         jog.engine = &engine; addAndMakeVisible (jog);
         for (auto* v : { &pitch, &volume })
         {
@@ -103,6 +107,20 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         }
         pitch.setTextValueSuffix ("%"); volume.setTextValueSuffix ("");
         wave.addChangeListener (this);
+    }
+    void syncToOther()
+    {
+        auto& o = other->engine;
+        if (engine.beat.bpm <= 0 || o.beat.bpm <= 0) return;
+        double ratio = o.beat.bpm * (1.0 + other->pitch.getValue() / 100.0) / engine.beat.bpm;
+        if (ratio > 1.5) ratio /= 2; else if (ratio < 0.67) ratio *= 2;
+        if (std::abs (ratio - 1.0) > 0.08) { title.setText ("Tempo too different to sync", dontSendNotification); return; }
+        pitch.setValue ((ratio - 1.0) * 100.0);
+        if (! (o.transport.isPlaying() && engine.transport.isPlaying())) return;
+        auto phase = [] (DeckEngine& e) { return (e.transport.getCurrentPosition() - e.beat.first) * e.beat.bpm / 60.0; };
+        double d = phase (o) - phase (engine);
+        d -= std::round (d);
+        engine.transport.setPosition (jmax (0.0, engine.transport.getCurrentPosition() + d * 60.0 / engine.beat.bpm));
     }
     void open (const File& f)
     {
@@ -117,7 +135,8 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     void tick()
     {
         auto p = engine.transport.getCurrentPosition(), len = engine.transport.getLengthInSeconds();
-        time.setText (clockText (p) + "  /  -" + clockText (jmax (0.0, len - p)), dontSendNotification);
+        time.setText (clockText (p) + "  /  -" + clockText (jmax (0.0, len - p))
+                      + "    " + String (engine.beat.bpm * (1.0 + pitch.getValue() / 100.0), 1) + " BPM", dontSendNotification);
         engine.strip.gain = Decibels::decibelsToGain ((float) knob[0].getValue());
         engine.strip.set ((float) knob[3].getValue(), (float) knob[2].getValue(), (float) knob[1].getValue(), knob[4].getValue());
         level = jmax (engine.transport.isPlaying() ? engine.strip.peak.load() : 0.0f, level * 0.85f);
@@ -160,10 +179,10 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         waveArea = r.removeFromTop (48);
         meter = r.removeFromTop (8);
         auto row = r.removeFromBottom (36);
-        const int w = row.getWidth() / 3;
-        for (auto* b : { &cue, &play, &load }) b->setBounds (row.removeFromLeft (w).reduced (3));
+        const int w = row.getWidth() / 4;
+        for (auto* b : { &cue, &play, &sync, &load }) b->setBounds (row.removeFromLeft (w).reduced (3));
         auto loopRow = r.removeFromBottom (30), hotRow = r.removeFromBottom (30);
-        const int lw = loopRow.getWidth() / 5, hw = hotRow.getWidth() / 4;
+        const int lw = loopRow.getWidth() / 9, hw = hotRow.getWidth() / 4;
         for (auto& p : loopPad) p.setBounds (loopRow.removeFromLeft (lw).reduced (2));
         for (auto& p : hotPad)  p.setBounds (hotRow.removeFromLeft (hw).reduced (2));
         pitch.setBounds (side (60));
@@ -191,6 +210,13 @@ struct ScrollingWaves : Component
             const double s0 = jmax (0.0, from), s1 = jmin (len, from + span);
             if (s1 <= s0) continue;
             const int x0 = (int) ((s0 - from) / span * getWidth()), x1 = (int) ((s1 - from) / span * getWidth());
+            if (d.engine.beat.bpm > 0)
+            {
+                const double step = 60.0 / d.engine.beat.bpm;
+                g.setColour (Colour (0xff44474e));
+                for (double t = d.engine.beat.first + std::ceil ((s0 - d.engine.beat.first) / step) * step; t < s1; t += step)
+                    g.fillRect ((int) ((t - from) / span * getWidth()), lane.getY(), 1, lane.getHeight());
+            }
             g.setColour (d.accent);
             d.wave.drawChannels (g, lane.withX (x0).withWidth (x1 - x0), s0, s1, 1.0f);
             g.setColour (Colours::orange);
@@ -238,6 +264,7 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
                 k.setColour (Slider::rotarySliderFillColourId, d->accent);
                 k.setColour (Slider::rotarySliderOutlineColourId, Colour (0xff6a6e76));
             }
+        a->other = b.get(); b->other = a.get();
         a->jog.accent = a->accent; b->jog.accent = b->accent;
         scroll.decks[0] = a.get(); scroll.decks[1] = b.get();
         addAndMakeVisible (scroll); addAndMakeVisible (browser);
