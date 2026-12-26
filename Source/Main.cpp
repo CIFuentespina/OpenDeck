@@ -49,6 +49,8 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     std::unique_ptr<FileChooser> chooser;
     Rectangle<int> waveArea;
     JogWheel jog;
+    Slider fx[3];
+    Label fxName[3];
     TextButton hotPad[4], loopPad[9];
     TextButton sync { "Sync" };
     DeckView* other = nullptr;
@@ -99,6 +101,14 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         loopPad[4].onClick = [this] { engine.exitLoop(); };
         for (int i = 0; i < 4; ++i) loopPad[5 + i].onClick = [this, i] { engine.beatLoop (1 << i); };
         addAndMakeVisible (sync); sync.onClick = [this] { syncToOther(); };
+        const char* fxNames[] { "ECHO", "REVERB", "FLANGER" };
+        for (int i = 0; i < 3; ++i)
+        {
+            fx[i].setRange (0.0, 0.8, 0.01); fx[i].setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+            fx[i].setDoubleClickReturnValue (true, 0.0);
+            fxName[i].setText (fxNames[i], dontSendNotification);
+            addAndMakeVisible (fx[i]); addAndMakeVisible (fxName[i]);
+        }
         jog.engine = &engine; addAndMakeVisible (jog);
         for (auto* v : { &pitch, &volume })
         {
@@ -137,6 +147,10 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         auto p = engine.transport.getCurrentPosition(), len = engine.transport.getLengthInSeconds();
         time.setText (clockText (p) + "  /  -" + clockText (jmax (0.0, len - p))
                       + "    " + String (engine.beat.bpm * (1.0 + pitch.getValue() / 100.0), 1) + " BPM", dontSendNotification);
+        engine.strip.echo = (float) fx[0].getValue();
+        engine.strip.reverb = (float) fx[1].getValue();
+        engine.strip.flanger = (float) fx[2].getValue();
+        if (engine.beat.bpm > 0) engine.strip.echoSeconds = (float) (30.0 / engine.beat.bpm);
         engine.strip.gain = Decibels::decibelsToGain ((float) knob[0].getValue());
         engine.strip.set ((float) knob[3].getValue(), (float) knob[2].getValue(), (float) knob[1].getValue(), knob[4].getValue());
         level = jmax (engine.transport.isPlaying() ? engine.strip.peak.load() : 0.0f, level * 0.85f);
@@ -185,6 +199,13 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         const int lw = loopRow.getWidth() / 9, hw = hotRow.getWidth() / 4;
         for (auto& p : loopPad) p.setBounds (loopRow.removeFromLeft (lw).reduced (2));
         for (auto& p : hotPad)  p.setBounds (hotRow.removeFromLeft (hw).reduced (2));
+        auto fxRow = r.removeFromBottom (24);
+        const int fw = fxRow.getWidth() / 3;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto cell = fxRow.removeFromLeft (fw);
+            fxName[i].setBounds (cell.removeFromLeft (64)); fx[i].setBounds (cell);
+        }
         pitch.setBounds (side (60));
         jog.setBounds (r);
     }
@@ -226,12 +247,95 @@ struct ScrollingWaves : Component
     }
 };
 
+// master stage: applies master volume, then records exactly what you hear
+struct Recorder : AudioSource
+{
+    AudioSource& input;
+    TimeSliceThread thread { "recorder" };
+    CriticalSection lock;
+    std::unique_ptr<AudioFormatWriter::ThreadedWriter> writer;
+    std::atomic<float> gain { 0.8f };
+    double rate = 44100;
+    Recorder (AudioSource& in) : input (in) { thread.startThread(); }
+    void prepareToPlay (int n, double sr) override { stop(); rate = sr; input.prepareToPlay (n, sr); }
+    void releaseResources() override { stop(); input.releaseResources(); }
+    void getNextAudioBlock (const AudioSourceChannelInfo& info) override
+    {
+        input.getNextAudioBlock (info);
+        info.buffer->applyGain (info.startSample, info.numSamples, gain);
+        const ScopedLock l (lock);
+        if (writer != nullptr && info.buffer->getNumChannels() >= 2)
+        {
+            const float* d[] { info.buffer->getReadPointer (0, info.startSample), info.buffer->getReadPointer (1, info.startSample) };
+            writer->write (d, info.numSamples);
+        }
+    }
+    bool start (const File& f)
+    {
+        std::unique_ptr<FileOutputStream> out (f.createOutputStream());
+        if (out == nullptr) return false;
+        WavAudioFormat wav;
+        auto* w = wav.createWriterFor (out.get(), rate, 2, 16, {}, 0);
+        if (w == nullptr) return false;
+        out.release();
+        const ScopedLock l (lock);
+        writer = std::make_unique<AudioFormatWriter::ThreadedWriter> (w, thread, 65536);
+        return true;
+    }
+    void stop() { const ScopedLock l (lock); writer.reset(); }
+};
+
+struct Queue : ListBoxModel
+{
+    Array<File> files;
+    ListBox box { "Automix", this };
+    int getNumRows() override { return files.size(); }
+    void paintListBoxItem (int row, Graphics& g, int w, int h, bool) override
+    {
+        g.setColour (Colours::white);
+        g.drawText (String (row + 1) + ".  " + files[row].getFileNameWithoutExtension(), 6, 0, w - 6, h, Justification::centredLeft);
+    }
+    void listBoxItemDoubleClicked (int row, const MouseEvent&) override { files.remove (row); box.updateContent(); }
+};
+
 struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener, FileBrowserListener
 {
     AudioDeviceManager device;
     AudioFormatManager formats;
     MixerAudioSource mixer;
     AudioSourcePlayer player;
+    Recorder recorder { mixer };
+    Queue queue;
+    TextButton addMix { "Add to Automix" }, autoMix { "Automix" }, rec { "Record" };
+    DeckView* incoming = nullptr;
+    double fadeStart = 0;
+    void stepAutomix()
+    {
+        if (! autoMix.getToggleState()) { incoming = nullptr; return; }
+        const bool onA = a->engine.transport.isPlaying(), onB = b->engine.transport.isPlaying();
+        if (incoming != nullptr)
+        {
+            const double t = jlimit (0.0, 1.0, (Time::getMillisecondCounterHiRes() - fadeStart) / 8000.0);
+            const bool toRight = incoming == b.get();
+            cross.setValue (toRight ? t : 1.0 - t);
+            if (t >= 1.0) { incoming->other->engine.transport.stop(); incoming = nullptr; }
+            return;
+        }
+        if (queue.files.isEmpty()) return;
+        DeckView* next = nullptr;
+        if (! onA && ! onB) { next = a.get(); cross.setValue (0.0); }
+        else if (onA != onB)
+        {
+            auto& t = (onA ? a : b)->engine.transport;
+            if (t.getLengthInSeconds() - t.getCurrentPosition() > 10.0) return;
+            next = onA ? b.get() : a.get();
+        }
+        if (next == nullptr) return;
+        next->open (queue.files.removeAndReturn (0)); queue.box.updateContent();
+        if (next->engine.reader == nullptr) return;
+        next->engine.transport.setPosition (0); next->engine.playPause();
+        if (onA || onB) { incoming = next; fadeStart = Time::getMillisecondCounterHiRes(); }
+    }
     std::unique_ptr<DeckView> a, b;
     Slider cross, master;
     ComboBox target;
@@ -270,6 +374,19 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         addAndMakeVisible (scroll); addAndMakeVisible (browser);
         addAndMakeVisible (toA); addAndMakeVisible (toB);
         browser.addListener (this);
+        addAndMakeVisible (queue.box); addAndMakeVisible (addMix); addAndMakeVisible (autoMix); addAndMakeVisible (rec);
+        autoMix.setClickingTogglesState (true);
+        autoMix.setColour (TextButton::buttonOnColourId, Colours::green);
+        addMix.onClick = [this] {
+            auto f = browser.getSelectedFile (0);
+            if (f.existsAsFile()) { queue.files.add (f); queue.box.updateContent(); }
+        };
+        rec.onClick = [this] {
+            if (recorder.writer != nullptr) { recorder.stop(); return; }
+            auto f = File::getSpecialLocation (File::userMusicDirectory)
+                         .getNonexistentChildFile ("OpenDeck-mix", ".wav");
+            status.setText (recorder.start (f) ? "Recording to " + f.getFullPathName() : String ("Cannot record"), dontSendNotification);
+        };
         toA.onClick = [this] { a->open (browser.getSelectedFile (0)); };
         toB.onClick = [this] { b->open (browser.getSelectedFile (0)); };
         for (Component* c : std::initializer_list<Component*> { a.get(), b.get(), &cross, &master, &target, &learn, &audio, &status })
@@ -287,14 +404,14 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         mapping = std::make_unique<PropertiesFile> (o);
         mixer.addInputSource (&a->engine.strip, false);
         mixer.addInputSource (&b->engine.strip, false);
-        player.setSource (&mixer);
+        player.setSource (&recorder);
         device.initialiseWithDefaultDevices (0, 2);
         device.addAudioCallback (&player);
         device.addMidiInputDeviceCallback ({}, this);
         devices = MidiDeviceListConnection::make ([this] { connectMidi(); });
         connectMidi();
         addKeyListener (this); setWantsKeyboardFocus (true);
-        setSize (1280, 800); startTimerHz (30);
+        setSize (1280, 840); startTimerHz (30);
     }
     ~MainView() override
     {
@@ -370,7 +487,9 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         auto angle = cross.getValue() * MathConstants<double>::halfPi;
         a->engine.transport.setGain ((float) (a->volume.getValue() * std::cos (angle)));
         b->engine.transport.setGain ((float) (b->volume.getValue() * std::sin (angle)));
-        player.setGain ((float) master.getValue());
+        recorder.gain = (float) master.getValue();
+        rec.setButtonText (recorder.writer != nullptr ? "Stop recording" : "Record");
+        stepAutomix();
         a->tick(); b->tick(); scroll.repaint();
     }
     void resized() override
@@ -382,13 +501,18 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         learn.setBounds (top.removeFromLeft (110).reduced (4));
         status.setBounds (top);
         scroll.setBounds (r.removeFromTop (130));
-        auto decks = r.removeFromTop (370);
+        auto decks = r.removeFromTop (394);
         a->setBounds (decks.removeFromLeft (getWidth() / 2)); b->setBounds (decks);
         auto mix = r.removeFromTop (36);
         toA.setBounds (mix.removeFromLeft (100).reduced (4));
         toB.setBounds (mix.removeFromRight (100).reduced (4));
         master.setBounds (mix.removeFromRight (260).reduced (4));
         cross.setBounds (mix.withSizeKeepingCentre (360, 36));
+        auto right = r.removeFromRight (getWidth() / 3).reduced (6);
+        auto buttons = right.removeFromTop (30);
+        const int w = buttons.getWidth() / 3;
+        for (auto* c : { &addMix, &autoMix, &rec }) c->setBounds (buttons.removeFromLeft (w).reduced (2));
+        queue.box.setBounds (right);
         browser.setBounds (r.reduced (6));
     }
 };

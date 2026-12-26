@@ -9,9 +9,17 @@ struct ChannelStrip : juce::AudioSource
     std::atomic<double> rate { 44100.0 };
     std::atomic<float> gain { 1.0f }, peak { 0.0f };
     float lastGain = 1.0f;
+    std::atomic<float> echo { 0 }, reverb { 0 }, flanger { 0 }, echoSeconds { 0.25f };
+    juce::AudioBuffer<float> echoLine, flangeLine;
+    int echoAt = 0, flangeAt = 0;
+    double sweepPhase = 0;
+    juce::Reverb room;
 
     ChannelStrip (juce::AudioSource& in) : input (in) {}
-    void prepareToPlay (int n, double sr) override { rate = sr; input.prepareToPlay (n, sr); }
+    void prepareToPlay (int n, double sr) override { rate = sr; input.prepareToPlay (n, sr);
+        echoLine.setSize (2, (int) (sr * 2)); echoLine.clear();
+        flangeLine.setSize (2, (int) (sr * 0.02)); flangeLine.clear();
+        room.setSampleRate (sr); echoAt = flangeAt = 0; }
     void releaseResources() override { input.releaseResources(); }
 
     // EQ in dB (-26..+6), sweep -1 (low-pass) .. 0 (off) .. +1 (high-pass)
@@ -40,6 +48,31 @@ struct ChannelStrip : juce::AudioSource
         for (int ch = 0; ch < juce::jmin (2, b.getNumChannels()); ++ch)
             for (auto& f : filters[ch])
                 f.processSamples (b.getWritePointer (ch, info.startSample), info.numSamples);
+        if (b.getNumChannels() >= 2)
+        {
+            float* out[2] { b.getWritePointer (0, info.startSample), b.getWritePointer (1, info.startSample) };
+            const int el = echoLine.getNumSamples(), fl = flangeLine.getNumSamples();
+            const int gap = juce::jlimit (1, el - 1, (int) (echoSeconds * rate.load()));
+            const float e = echo, f = flanger;
+            for (int i = 0; i < info.numSamples; ++i)
+            {
+                sweepPhase += juce::MathConstants<double>::twoPi * 0.25 / rate.load();
+                const int fd = 1 + (int) ((0.001 + 0.004 * (0.5 + 0.5 * std::sin (sweepPhase))) * rate.load());
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float v = out[ch][i];
+                    flangeLine.setSample (ch, flangeAt, v);
+                    v += f * flangeLine.getSample (ch, (flangeAt - fd + fl) % fl);
+                    const float tail = echoLine.getSample (ch, (echoAt - gap + el) % el);
+                    echoLine.setSample (ch, echoAt, (e > 0 ? v : 0.0f) + tail * 0.5f);
+                    out[ch][i] = v + tail * e;
+                }
+                echoAt = (echoAt + 1) % el; flangeAt = (flangeAt + 1) % fl;
+            }
+            juce::Reverb::Parameters p;
+            p.wetLevel = reverb * 0.5f; p.dryLevel = 0.5f; p.roomSize = 0.7f;
+            if (reverb > 0) { room.setParameters (p); room.processStereo (out[0], out[1], info.numSamples); }
+        }
         peak = b.getMagnitude (info.startSample, info.numSamples);
     }
 };
