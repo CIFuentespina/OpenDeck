@@ -49,6 +49,7 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     std::unique_ptr<FileChooser> chooser;
     Rectangle<int> waveArea;
     JogWheel jog;
+    TextButton hotPad[4], loopPad[5];
     bool isRight = false;
 
     DeckView (AudioFormatManager& f) : formats (f), wave (512, f, cache)
@@ -79,6 +80,21 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
             knobName[i].setJustificationType (Justification::centred);
             addAndMakeVisible (k); addAndMakeVisible (knobName[i]);
         }
+        for (int i = 0; i < 4; ++i)
+        {
+            hotPad[i].setButtonText ("HOT " + String (i + 1));
+            hotPad[i].onClick = [this, i] {
+                if (ModifierKeys::currentModifiers.isShiftDown()) engine.hot[i] = -1; else engine.hotCue (i);
+            };
+            addAndMakeVisible (hotPad[i]);
+        }
+        const char* loops[] { "IN", "OUT", "1/2", "x2", "EXIT" };
+        for (int i = 0; i < 5; ++i) { loopPad[i].setButtonText (loops[i]); addAndMakeVisible (loopPad[i]); }
+        loopPad[0].onClick = [this] { engine.setIn(); };
+        loopPad[1].onClick = [this] { engine.setOut(); };
+        loopPad[2].onClick = [this] { engine.scaleLoop (0.5); };
+        loopPad[3].onClick = [this] { engine.scaleLoop (2.0); };
+        loopPad[4].onClick = [this] { engine.exitLoop(); };
         jog.engine = &engine; addAndMakeVisible (jog);
         for (auto* v : { &pitch, &volume })
         {
@@ -105,6 +121,10 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         engine.strip.gain = Decibels::decibelsToGain ((float) knob[0].getValue());
         engine.strip.set ((float) knob[3].getValue(), (float) knob[2].getValue(), (float) knob[1].getValue(), knob[4].getValue());
         level = jmax (engine.transport.isPlaying() ? engine.strip.peak.load() : 0.0f, level * 0.85f);
+        for (int i = 0; i < 4; ++i)
+            hotPad[i].setColour (TextButton::buttonColourId, engine.hot[i] < 0 ? Colour (0xff2b2e33) : accent.darker());
+        loopPad[1].setColour (TextButton::buttonColourId,
+                              engine.reader && engine.reader->loopEnd > 0 ? accent.darker() : Colour (0xff2b2e33));
         repaint (waveArea); repaint (meter); jog.repaint();
     }
     void paint (Graphics& g) override
@@ -142,6 +162,10 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         auto row = r.removeFromBottom (36);
         const int w = row.getWidth() / 3;
         for (auto* b : { &cue, &play, &load }) b->setBounds (row.removeFromLeft (w).reduced (3));
+        auto loopRow = r.removeFromBottom (30), hotRow = r.removeFromBottom (30);
+        const int lw = loopRow.getWidth() / 5, hw = hotRow.getWidth() / 4;
+        for (auto& p : loopPad) p.setBounds (loopRow.removeFromLeft (lw).reduced (2));
+        for (auto& p : hotPad)  p.setBounds (hotRow.removeFromLeft (hw).reduced (2));
         pitch.setBounds (side (60));
         jog.setBounds (r);
     }
@@ -208,6 +232,12 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         formats.registerBasicFormats();
         a = std::make_unique<DeckView> (formats); b = std::make_unique<DeckView> (formats);
         b->accent = Colours::red; b->isRight = true;
+        for (auto* d : { a.get(), b.get() })
+            for (auto& k : d->knob)
+            {
+                k.setColour (Slider::rotarySliderFillColourId, d->accent);
+                k.setColour (Slider::rotarySliderOutlineColourId, Colour (0xff6a6e76));
+            }
         a->jog.accent = a->accent; b->jog.accent = b->accent;
         scroll.decks[0] = a.get(); scroll.decks[1] = b.get();
         addAndMakeVisible (scroll); addAndMakeVisible (browser);
@@ -237,7 +267,7 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         devices = MidiDeviceListConnection::make ([this] { connectMidi(); });
         connectMidi();
         addKeyListener (this); setWantsKeyboardFocus (true);
-        setSize (1280, 780); startTimerHz (30);
+        setSize (1280, 800); startTimerHz (30);
     }
     ~MainView() override
     {
@@ -325,7 +355,7 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         learn.setBounds (top.removeFromLeft (110).reduced (4));
         status.setBounds (top);
         scroll.setBounds (r.removeFromTop (130));
-        auto decks = r.removeFromTop (320);
+        auto decks = r.removeFromTop (370);
         a->setBounds (decks.removeFromLeft (getWidth() / 2)); b->setBounds (decks);
         auto mix = r.removeFromTop (36);
         toA.setBounds (mix.removeFromLeft (100).reduced (4));

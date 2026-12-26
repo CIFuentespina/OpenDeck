@@ -43,29 +43,89 @@ struct ChannelStrip : juce::AudioSource
     }
 };
 
+// whole track in memory, so seeking and looping are instant and sample-accurate
+struct TrackSource : juce::PositionableAudioSource
+{
+    juce::AudioBuffer<float> data;
+    std::atomic<juce::int64> pos { 0 }, loopStart { 0 }, loopEnd { 0 };
+    void prepareToPlay (int, double) override {}
+    void releaseResources() override {}
+    void setNextReadPosition (juce::int64 p) override { pos = p; }
+    juce::int64 getNextReadPosition() const override { return pos; }
+    juce::int64 getTotalLength() const override { return data.getNumSamples(); }
+    bool isLooping() const override { return false; }
+    void getNextAudioBlock (const juce::AudioSourceChannelInfo& info) override
+    {
+        info.clearActiveBufferRegion();
+        juce::int64 p = pos, a = loopStart, b = loopEnd;
+        for (int done = 0; done < info.numSamples;)
+        {
+            const bool looping = b > a && p < b;
+            const auto limit = looping ? b : getTotalLength();
+            const int n = (int) juce::jmin ((juce::int64) (info.numSamples - done), limit - p);
+            if (n <= 0) { p += info.numSamples - done; break; }
+            for (int ch = 0; ch < juce::jmin (2, info.buffer->getNumChannels()); ++ch)
+                info.buffer->copyFrom (ch, info.startSample + done, data, ch, (int) p, n);
+            done += n; p += n;
+            if (looping && p >= b) p = a;
+        }
+        pos = p;
+    }
+};
+
 struct DeckEngine
 {
     juce::AudioTransportSource transport;
     juce::ResamplingAudioSource output { &transport, false, 2 };
-    std::unique_ptr<juce::AudioFormatReaderSource> reader;
+    std::unique_ptr<TrackSource> reader;
+    double hot[4] { -1, -1, -1, -1 };
+    double rate = 44100, loopIn = -1;
     ChannelStrip strip { output };
-    juce::TimeSliceThread readAhead { "read-ahead" };
     double cue = 0;
 
-    DeckEngine()  { readAhead.startThread(); }
     ~DeckEngine() { transport.setSource (nullptr); }
 
     bool load (juce::AudioFormatManager& formats, const juce::File& file)
     {
-        auto* r = formats.createReaderFor (file);
-        if (r == nullptr) return false;
-        auto next = std::make_unique<juce::AudioFormatReaderSource> (r, true);
+        std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (file));
+        if (r == nullptr || r->lengthInSamples > (juce::int64) (r->sampleRate * 1800)) return false;
+        auto next = std::make_unique<TrackSource>();
+        next->data.setSize (2, (int) r->lengthInSamples);
+        r->read (&next->data, 0, (int) r->lengthInSamples, 0, true, true);
+        rate = r->sampleRate;
         transport.stop();
-        transport.setSource (next.get(), 32768, &readAhead, r->sampleRate);
+        transport.setSource (next.get(), 0, nullptr, rate);
         reader = std::move (next);
-        cue = 0;
+        cue = 0; loopIn = -1;
+        for (auto& h : hot) h = -1;
         return true;
     }
+    void hotCue (int i)
+    {
+        if (! reader) return;
+        if (hot[i] < 0) hot[i] = transport.getCurrentPosition();
+        else { exitLoop(); transport.setPosition (hot[i]); }
+    }
+    void setIn()  { if (reader) { exitLoop(); loopIn = transport.getCurrentPosition(); } }
+    void setOut()
+    {
+        const double now = transport.getCurrentPosition();
+        if (reader && loopIn >= 0 && now > loopIn + 0.02)
+        {
+            reader->loopStart = (juce::int64) (loopIn * rate);
+            reader->loopEnd = (juce::int64) (now * rate);
+            transport.setPosition (loopIn);
+        }
+    }
+    void scaleLoop (double factor)
+    {
+        if (! reader || reader->loopEnd <= reader->loopStart) return;
+        const juce::int64 a = reader->loopStart, len = (juce::int64) ((reader->loopEnd - a) * factor);
+        if (len < (juce::int64) (rate * 0.02) || a + len > reader->getTotalLength()) return;
+        reader->loopEnd = a + len;
+        if (reader->pos >= a + len) reader->pos = a;
+    }
+    void exitLoop() { if (reader) reader->loopEnd = 0; }
     void playPause() { if (transport.isPlaying()) transport.stop(); else if (reader) transport.start(); }
     void pressCue()
     {
