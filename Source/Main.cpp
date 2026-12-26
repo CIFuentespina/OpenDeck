@@ -1,4 +1,5 @@
 #include "DeckEngine.h"
+#include "Library.h"
 using namespace juce;
 
 static String clockText (double s) { return String::formatted ("%02d:%02d", (int) s / 60, (int) s % 60); }
@@ -49,6 +50,7 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     std::unique_ptr<FileChooser> chooser;
     Rectangle<int> waveArea;
     JogWheel jog;
+    std::function<void (File, double)> onLoaded;
     Slider fx[3];
     Label fxName[3];
     TextButton hotPad[4], loopPad[9];
@@ -138,6 +140,7 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
         if (! engine.load (formats, f)) { title.setText ("Unsupported file", dontSendNotification); return; }
         title.setText (f.getFileNameWithoutExtension(), dontSendNotification);
         wave.setSource (new FileInputSource (f));
+        if (onLoaded) onLoaded (f, engine.beat.bpm);
     }
     void changeListenerCallback (ChangeBroadcaster*) override { repaint(); }
     bool isInterestedInFileDrag (const StringArray&) override { return true; }
@@ -298,7 +301,7 @@ struct Queue : ListBoxModel
     void listBoxItemDoubleClicked (int row, const MouseEvent&) override { files.remove (row); box.updateContent(); }
 };
 
-struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener, FileBrowserListener
+struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
 {
     AudioDeviceManager device;
     AudioFormatManager formats;
@@ -347,14 +350,10 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
     MidiDeviceListConnection devices;
     bool learning = false;
     ScrollingWaves scroll;
-    WildcardFileFilter filter { "*.mp3;*.wav;*.flac;*.aif;*.aiff;*.ogg", "*", "Audio" };
-    FileBrowserComponent browser { FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
-                                   File::getSpecialLocation (File::userMusicDirectory), &filter, nullptr };
+    Library library { formats };
+    TextButton saveList { "Save playlist" }, openList { "Open playlist" };
+    std::unique_ptr<FileChooser> listChooser;
     TextButton toA { "Load to A" }, toB { "Load to B" };
-    void selectionChanged() override {}
-    void fileClicked (const File&, const MouseEvent&) override {}
-    void browserRootChanged (const File&) override {}
-    void fileDoubleClicked (const File& f) override { (a->engine.transport.isPlaying() ? *b : *a).open (f); }
     const StringArray actions { "Play 1", "Cue 1", "Pitch 1", "Volume 1", "Play 2", "Cue 2", "Pitch 2", "Volume 2", "Crossfader", "Master" };
 
     MainView()
@@ -371,14 +370,37 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         a->other = b.get(); b->other = a.get();
         a->jog.accent = a->accent; b->jog.accent = b->accent;
         scroll.decks[0] = a.get(); scroll.decks[1] = b.get();
-        addAndMakeVisible (scroll); addAndMakeVisible (browser);
+        addAndMakeVisible (scroll); addAndMakeVisible (library);
+        addAndMakeVisible (saveList); addAndMakeVisible (openList);
         addAndMakeVisible (toA); addAndMakeVisible (toB);
-        browser.addListener (this);
+        library.onOpen = [this] (File f) { (a->engine.transport.isPlaying() ? *b : *a).open (f); };
+        for (auto* d : { a.get(), b.get() }) d->onLoaded = [this] (File f, double bpm) { library.setBpm (f, bpm); };
+        saveList.onClick = [this] {
+            listChooser = std::make_unique<FileChooser> ("Save playlist", File::getSpecialLocation (File::userMusicDirectory), "*.m3u");
+            listChooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles
+                                      | FileBrowserComponent::warnAboutOverwriting, [this] (const FileChooser& c) {
+                if (c.getResult() == File()) return;
+                String text;
+                for (auto& f : queue.files) text << f.getFullPathName() << newLine;
+                c.getResult().withFileExtension ("m3u").replaceWithText (text);
+            });
+        };
+        openList.onClick = [this] {
+            listChooser = std::make_unique<FileChooser> ("Open playlist", File::getSpecialLocation (File::userMusicDirectory), "*.m3u");
+            listChooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& c) {
+                if (! c.getResult().existsAsFile()) return;
+                StringArray lines; c.getResult().readLines (lines);
+                queue.files.clear();
+                for (auto& line : lines)
+                    if (File::isAbsolutePath (line) && File (line).existsAsFile()) queue.files.add (File (line));
+                queue.box.updateContent();
+            });
+        };
         addAndMakeVisible (queue.box); addAndMakeVisible (addMix); addAndMakeVisible (autoMix); addAndMakeVisible (rec);
         autoMix.setClickingTogglesState (true);
         autoMix.setColour (TextButton::buttonOnColourId, Colours::green);
         addMix.onClick = [this] {
-            auto f = browser.getSelectedFile (0);
+            auto f = library.selected();
             if (f.existsAsFile()) { queue.files.add (f); queue.box.updateContent(); }
         };
         rec.onClick = [this] {
@@ -387,8 +409,8 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
                          .getNonexistentChildFile ("OpenDeck-mix", ".wav");
             status.setText (recorder.start (f) ? "Recording to " + f.getFullPathName() : String ("Cannot record"), dontSendNotification);
         };
-        toA.onClick = [this] { a->open (browser.getSelectedFile (0)); };
-        toB.onClick = [this] { b->open (browser.getSelectedFile (0)); };
+        toA.onClick = [this] { a->open (library.selected()); };
+        toB.onClick = [this] { b->open (library.selected()); };
         for (Component* c : std::initializer_list<Component*> { a.get(), b.get(), &cross, &master, &target, &learn, &audio, &status })
             addAndMakeVisible (c);
         cross.setRange (0, 1, 0.001); cross.setValue (0.5); cross.setTextValueSuffix (" A-B");
@@ -512,8 +534,10 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         auto buttons = right.removeFromTop (30);
         const int w = buttons.getWidth() / 3;
         for (auto* c : { &addMix, &autoMix, &rec }) c->setBounds (buttons.removeFromLeft (w).reduced (2));
+        auto lists = right.removeFromBottom (30);
+        saveList.setBounds (lists.removeFromLeft (lists.getWidth() / 2).reduced (2)); openList.setBounds (lists.reduced (2));
         queue.box.setBounds (right);
-        browser.setBounds (r.reduced (6));
+        library.setBounds (r.reduced (6));
     }
 };
 
