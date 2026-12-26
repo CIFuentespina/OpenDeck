@@ -3,6 +3,35 @@ using namespace juce;
 
 static String clockText (double s) { return String::formatted ("%02d:%02d", (int) s / 60, (int) s % 60); }
 
+struct JogWheel : Component
+{
+    DeckEngine* engine = nullptr;
+    Colour accent;
+    float last = 0;
+    float angle (const MouseEvent& e) { return std::atan2 (e.position.x - getWidth() * 0.5f, getHeight() * 0.5f - e.position.y); }
+    void mouseDown (const MouseEvent& e) override { last = angle (e); }
+    void mouseDrag (const MouseEvent& e) override
+    {
+        const float now = angle (e), pi = MathConstants<float>::pi;
+        float d = now - last; last = now;
+        if (d > pi) d -= 2 * pi; else if (d < -pi) d += 2 * pi;
+        engine->transport.setPosition (jlimit (0.0, engine->transport.getLengthInSeconds(),
+                                               engine->transport.getCurrentPosition() + d / (2 * pi) * 1.8));
+    }
+    void paint (Graphics& g) override
+    {
+        auto size = (float) jmin (getWidth(), getHeight()) - 8.0f;
+        auto r = getLocalBounds().toFloat().withSizeKeepingCentre (size, size);
+        g.setColour (Colour (0xff25272c)); g.fillEllipse (r);
+        g.setColour (Colour (0xff55585f)); g.drawEllipse (r, 3.0f);
+        auto c = r.getCentre();
+        const float a = (float) (engine->transport.getCurrentPosition() / 1.8 * MathConstants<double>::twoPi);
+        g.setColour (accent);
+        g.drawLine ({ c, c.getPointOnCircumference (size * 0.47f, a) }, 6.0f);
+        g.fillEllipse (r.withSizeKeepingCentre (size * 0.22f, size * 0.22f));
+    }
+};
+
 struct DeckView : Component, FileDragAndDropTarget, ChangeListener
 {
     DeckEngine engine;
@@ -12,8 +41,15 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     TextButton load { "Load" }, play { "Play/Pause" }, cue { "Cue" };
     Slider pitch, volume;
     Label title, time;
+    Slider knob[5];
+    Label knobName[5];
+    float level = 0;
+    Rectangle<int> meter;
+    Colour accent { Colours::deepskyblue };
     std::unique_ptr<FileChooser> chooser;
     Rectangle<int> waveArea;
+    JogWheel jog;
+    bool isRight = false;
 
     DeckView (AudioFormatManager& f) : formats (f), wave (512, f, cache)
     {
@@ -31,6 +67,25 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
             chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
                                   [this] (const FileChooser& c) { open (c.getResult()); });
         };
+        const char* names[] { "GAIN", "HIGH", "MID", "LOW", "FILTER" };
+        for (int i = 0; i < 5; ++i)
+        {
+            auto& k = knob[i];
+            k.setSliderStyle (Slider::RotaryVerticalDrag);
+            k.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+            if (i == 4) k.setRange (-1.0, 1.0, 0.01); else if (i == 0) k.setRange (-12.0, 12.0, 0.1); else k.setRange (-26.0, 6.0, 0.1);
+            k.setValue (0.0); k.setDoubleClickReturnValue (true, 0.0);
+            knobName[i].setText (names[i], dontSendNotification);
+            knobName[i].setJustificationType (Justification::centred);
+            addAndMakeVisible (k); addAndMakeVisible (knobName[i]);
+        }
+        jog.engine = &engine; addAndMakeVisible (jog);
+        for (auto* v : { &pitch, &volume })
+        {
+            v->setSliderStyle (Slider::LinearVertical);
+            v->setTextBoxStyle (Slider::TextBoxBelow, false, 62, 18);
+        }
+        pitch.setTextValueSuffix ("%"); volume.setTextValueSuffix ("");
         wave.addChangeListener (this);
     }
     void open (const File& f)
@@ -47,14 +102,19 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     {
         auto p = engine.transport.getCurrentPosition(), len = engine.transport.getLengthInSeconds();
         time.setText (clockText (p) + "  /  -" + clockText (jmax (0.0, len - p)), dontSendNotification);
-        repaint (waveArea);
+        engine.strip.gain = Decibels::decibelsToGain ((float) knob[0].getValue());
+        engine.strip.set ((float) knob[3].getValue(), (float) knob[2].getValue(), (float) knob[1].getValue(), knob[4].getValue());
+        level = jmax (engine.transport.isPlaying() ? engine.strip.peak.load() : 0.0f, level * 0.85f);
+        repaint (waveArea); repaint (meter); jog.repaint();
     }
     void paint (Graphics& g) override
     {
-        g.setColour (Colours::black); g.fillRect (waveArea);
+        g.setColour (Colours::black); g.fillRect (waveArea); g.fillRect (meter);
+        g.setColour (level >= 1.0f ? Colours::yellow : accent);
+        g.fillRect (meter.withWidth ((int) (meter.getWidth() * jmin (1.0f, level))));
         auto len = wave.getTotalLength();
         if (len <= 0) return;
-        g.setColour (Colours::deepskyblue); wave.drawChannels (g, waveArea, 0, len, 1.0f);
+        g.setColour (accent); wave.drawChannels (g, waveArea, 0, len, 1.0f);
         auto x = [&] (double s) { return waveArea.getX() + (int) (s / len * waveArea.getWidth()); };
         g.setColour (Colours::orange); g.fillRect (x (engine.cue), waveArea.getY(), 2, waveArea.getHeight());
         g.setColour (Colours::white);  g.fillRect (x (engine.transport.getCurrentPosition()), waveArea.getY(), 2, waveArea.getHeight());
@@ -66,16 +126,57 @@ struct DeckView : Component, FileDragAndDropTarget, ChangeListener
     }
     void resized() override
     {
-        auto r = getLocalBounds().reduced (8);
-        title.setBounds (r.removeFromTop (24)); time.setBounds (r.removeFromTop (24));
-        waveArea = r.removeFromTop (100);
-        auto row = r.removeFromTop (40);
-        for (auto* b : { &load, &play, &cue }) b->setBounds (row.removeFromLeft (getWidth() / 3 - 6).reduced (3));
-        pitch.setBounds (r.removeFromTop (40)); volume.setBounds (r.removeFromTop (40));
+        auto r = getLocalBounds().reduced (6);
+        auto side = [this, &r] (int w) { return isRight ? r.removeFromLeft (w) : r.removeFromRight (w); };
+        auto knobs = side (64);
+        const int h = knobs.getHeight() / 5;
+        for (int i = 0; i < 5; ++i)
+        {
+            auto cell = knobs.removeFromTop (h);
+            knobName[i].setBounds (cell.removeFromBottom (14)); knob[i].setBounds (cell);
+        }
+        volume.setBounds (side (60));
+        title.setBounds (r.removeFromTop (22)); time.setBounds (r.removeFromTop (20));
+        waveArea = r.removeFromTop (48);
+        meter = r.removeFromTop (8);
+        auto row = r.removeFromBottom (36);
+        const int w = row.getWidth() / 3;
+        for (auto* b : { &cue, &play, &load }) b->setBounds (row.removeFromLeft (w).reduced (3));
+        pitch.setBounds (side (60));
+        jog.setBounds (r);
     }
 };
 
-struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
+struct ScrollingWaves : Component
+{
+    DeckView* decks[2] {};
+    double span = 8.0;
+    void mouseWheelMove (const MouseEvent&, const MouseWheelDetails& w) override
+    {
+        span = jlimit (2.0, 32.0, span * (w.deltaY > 0 ? 0.8 : 1.25));
+    }
+    void paint (Graphics& g) override
+    {
+        g.fillAll (Colours::black);
+        auto r = getLocalBounds();
+        for (int i = 0; i < 2; ++i)
+        {
+            auto lane = r.removeFromTop (i == 0 ? getHeight() / 2 : r.getHeight()).reduced (0, 3);
+            auto& d = *decks[i];
+            const double len = d.wave.getTotalLength(), from = d.engine.transport.getCurrentPosition() - span / 2;
+            const double s0 = jmax (0.0, from), s1 = jmin (len, from + span);
+            if (s1 <= s0) continue;
+            const int x0 = (int) ((s0 - from) / span * getWidth()), x1 = (int) ((s1 - from) / span * getWidth());
+            g.setColour (d.accent);
+            d.wave.drawChannels (g, lane.withX (x0).withWidth (x1 - x0), s0, s1, 1.0f);
+            g.setColour (Colours::orange);
+            g.fillRect ((int) ((d.engine.cue - from) / span * getWidth()), lane.getY(), 2, lane.getHeight());
+        }
+        g.setColour (Colours::white); g.fillRect (getWidth() / 2, 0, 2, getHeight());
+    }
+};
+
+struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener, FileBrowserListener
 {
     AudioDeviceManager device;
     AudioFormatManager formats;
@@ -91,12 +192,29 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
     std::unique_ptr<PropertiesFile> mapping;
     MidiDeviceListConnection devices;
     bool learning = false;
+    ScrollingWaves scroll;
+    WildcardFileFilter filter { "*.mp3;*.wav;*.flac;*.aif;*.aiff;*.ogg", "*", "Audio" };
+    FileBrowserComponent browser { FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                                   File::getSpecialLocation (File::userMusicDirectory), &filter, nullptr };
+    TextButton toA { "Load to A" }, toB { "Load to B" };
+    void selectionChanged() override {}
+    void fileClicked (const File&, const MouseEvent&) override {}
+    void browserRootChanged (const File&) override {}
+    void fileDoubleClicked (const File& f) override { (a->engine.transport.isPlaying() ? *b : *a).open (f); }
     const StringArray actions { "Play 1", "Cue 1", "Pitch 1", "Volume 1", "Play 2", "Cue 2", "Pitch 2", "Volume 2", "Crossfader", "Master" };
 
     MainView()
     {
         formats.registerBasicFormats();
         a = std::make_unique<DeckView> (formats); b = std::make_unique<DeckView> (formats);
+        b->accent = Colours::red; b->isRight = true;
+        a->jog.accent = a->accent; b->jog.accent = b->accent;
+        scroll.decks[0] = a.get(); scroll.decks[1] = b.get();
+        addAndMakeVisible (scroll); addAndMakeVisible (browser);
+        addAndMakeVisible (toA); addAndMakeVisible (toB);
+        browser.addListener (this);
+        toA.onClick = [this] { a->open (browser.getSelectedFile (0)); };
+        toB.onClick = [this] { b->open (browser.getSelectedFile (0)); };
         for (Component* c : std::initializer_list<Component*> { a.get(), b.get(), &cross, &master, &target, &learn, &audio, &status })
             addAndMakeVisible (c);
         cross.setRange (0, 1, 0.001); cross.setValue (0.5); cross.setTextValueSuffix (" A-B");
@@ -110,8 +228,8 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         };
         PropertiesFile::Options o; o.applicationName = "OpenDeck"; o.filenameSuffix = ".settings"; o.osxLibrarySubFolder = "Application Support";
         mapping = std::make_unique<PropertiesFile> (o);
-        mixer.addInputSource (&a->engine.output, false);
-        mixer.addInputSource (&b->engine.output, false);
+        mixer.addInputSource (&a->engine.strip, false);
+        mixer.addInputSource (&b->engine.strip, false);
         player.setSource (&mixer);
         device.initialiseWithDefaultDevices (0, 2);
         device.addAudioCallback (&player);
@@ -119,7 +237,7 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         devices = MidiDeviceListConnection::make ([this] { connectMidi(); });
         connectMidi();
         addKeyListener (this); setWantsKeyboardFocus (true);
-        setSize (900, 420); startTimerHz (30);
+        setSize (1280, 780); startTimerHz (30);
     }
     ~MainView() override
     {
@@ -196,7 +314,7 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         a->engine.transport.setGain ((float) (a->volume.getValue() * std::cos (angle)));
         b->engine.transport.setGain ((float) (b->volume.getValue() * std::sin (angle)));
         player.setGain ((float) master.getValue());
-        a->tick(); b->tick();
+        a->tick(); b->tick(); scroll.repaint();
     }
     void resized() override
     {
@@ -206,10 +324,15 @@ struct MainView : Component, Timer, MidiInputCallback, AsyncUpdater, KeyListener
         target.setBounds (top.removeFromLeft (130).reduced (4));
         learn.setBounds (top.removeFromLeft (110).reduced (4));
         status.setBounds (top);
-        auto bottom = r.removeFromBottom (80);
-        cross.setBounds (bottom.removeFromTop (40).reduced (150, 4));
-        master.setBounds (bottom.reduced (250, 4));
-        a->setBounds (r.removeFromLeft (r.getWidth() / 2)); b->setBounds (r);
+        scroll.setBounds (r.removeFromTop (130));
+        auto decks = r.removeFromTop (320);
+        a->setBounds (decks.removeFromLeft (getWidth() / 2)); b->setBounds (decks);
+        auto mix = r.removeFromTop (36);
+        toA.setBounds (mix.removeFromLeft (100).reduced (4));
+        toB.setBounds (mix.removeFromRight (100).reduced (4));
+        master.setBounds (mix.removeFromRight (260).reduced (4));
+        cross.setBounds (mix.withSizeKeepingCentre (360, 36));
+        browser.setBounds (r.reduced (6));
     }
 };
 
